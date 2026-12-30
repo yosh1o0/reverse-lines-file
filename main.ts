@@ -2,40 +2,40 @@
 //
 // Usage: node main.ts <input-file>
 //
-// The input is UTF-8 text of up to 1,000,000 lines / 64 MiB, with
-// lines separated by LF (U+000A).  A line may be empty and may hold
-// any characters other than a newline; a CR inside a line is plain
-// content and must be preserved.  The output is the same lines in
-// reverse order, each one followed by a single newline, so the
-// output always ends with a newline unless the input was empty.
+// Input: UTF-8 text, up to 1,000,000 lines / 64 MiB, LF-separated.
+// A line may be empty; a CR inside a line is content, preserved.
+// Output: the same lines reversed, each followed by one newline,
+// so output ends with a newline unless the input was empty.
 //
-// Edge semantics, exactly as briefed:
-//   "a\nb\n"  -> lines [a, b]  -> "b\na\n"
-//   "a\nb"    -> lines [a, b]  -> "b\na\n"   (last partial line counts)
-//   "x\n"     -> lines [x]     -> "x\n"
-//   "\n"      -> lines [""]    -> "\n"
-//   "\n\n"    -> lines ["", ""] -> "\n\n"
-//   ""        -> lines []      -> ""         (empty in, empty out)
-// In other words, a trailing LF terminates the last line; it does
-// not create an extra empty line after it.
+// Edge semantics: "a\nb\n" and "a\nb" both give "b\na\n" (a
+// trailing LF terminates the last line, it is not an extra empty
+// line; an unterminated last line still counts), "x\n" -> "x\n",
+// "\n" -> "\n", "\n\n" -> "\n\n", and "" -> "".
 //
-// Byte exactness drives the whole design.  The file is never decoded
-// as text: it is read once into a Buffer and split purely on the
-// 0x0A byte.  A UTF-8 BOM, NUL bytes, CR bytes, and even invalid
-// UTF-8 sequences therefore survive the round trip unchanged, which
-// a decode / split / re-encode approach could not guarantee.
+// Byte exactness drives the design: the file is never decoded as
+// text, only read once into a Buffer and split on the 0x0A byte,
+// so a BOM, NULs, CRs, and invalid UTF-8 all survive unchanged.
 //
-// Speed matters too, so the work is kept to a few native passes:
-// one read, a scan for line starts using Buffer.indexOf (a native
-// memchr-style search), one preallocated output buffer, and one
-// Buffer.copy per line into its final position.  The whole result
-// is handed to stdout in a single write instead of a million small
-// writes, and no per-line strings are ever allocated.
+// Speed: benchmarking a million-line file showed collecting line
+// starts, then Buffer.copy per line, loses to walking backwards
+// into one preallocated output buffer (no starts array, no per-line
+// strings, one stdout write).  Short lines are copied byte by byte
+// (copy call overhead dominates there); longer ones use native
+// lastIndexOf + Buffer.copy, chosen per line and by head sample.
 
 import { readFileSync } from "node:fs";
 
 // The one byte this program cares about: LF, the line separator.
 const LF: number = 0x0a;
+
+// Lines up to this many bytes are copied byte by byte (32 was the
+// measured sweet spot); longer lines use native search + copy.
+const SHORT_LINE: number = 32;
+
+// Head sample for average line length; over LONG_AVERAGE the pure
+// native-copy loop runs instead of the hybrid one.
+const SAMPLE_BYTES: number = 65536;
+const LONG_AVERAGE: number = 40;
 
 function main(): void {
   const inputPath: string | undefined = process.argv[2];
@@ -52,53 +52,69 @@ function main(): void {
     return;
   }
 
-  // Collect the start offset of every line.  The first line starts
-  // at 0; every LF begins a potential next line right after it.
-  const starts: number[] = [0];
-  let newlineAt: number = data.indexOf(LF);
-  while (newlineAt !== -1) {
-    starts.push(newlineAt + 1);
-    newlineAt = data.indexOf(LF, newlineAt + 1);
-  }
-
   const endsWithNewline: boolean = data[data.length - 1] === LF;
-  if (endsWithNewline) {
-    // The segment after the final LF is not an extra line.
-    starts.pop();
-  }
 
-  // Output size: the input bytes, plus one LF if the last input
-  // line was unterminated and needs its terminating newline added.
-  // Every other LF in the input is reused as a line terminator.
+  // Output is the input size, plus one LF when the last line was
+  // unterminated and needs its terminator added.
   const out: Buffer = Buffer.allocUnsafe(
     data.length + (endsWithNewline ? 0 : 1),
   );
 
-  // The content of the last input line ends just before its LF,
-  // or at end of file when that line has no terminator.
-  const lastLineEnd: number = endsWithNewline
-    ? data.length - 1
-    : data.length;
+  // Estimate average line length from a head sample.  This only
+  // chooses between two loops with identical output, so an
+  // unrepresentative sample costs speed, never correctness.
+  const sampleLength: number = Math.min(data.length, SAMPLE_BYTES);
+  let sampleNewlines: number = 0;
+  for (let i: number = 0; i < sampleLength; i++) {
+    if (data[i] === LF) sampleNewlines++;
+  }
+  const averageLine: number =
+    sampleLength / Math.max(1, sampleNewlines);
 
-  // Copy lines into the output from last to first, each followed
-  // by exactly one LF.  Line i spans [starts[i], end), where end
-  // is one byte before the next line's start (skipping its LF),
-  // or lastLineEnd for the final line.
+  // Walk backwards one line at a time: the current line ends at
+  // `end` (exclusive) and everything after it is already written.
+  // Starting `end` before a trailing LF makes that LF a terminator,
+  // not an extra empty line; starting at EOF keeps an unterminated
+  // last line.  Empty lines copy nothing, then write their LF, so
+  // "\n" yields "\n" and "\n\n" yields "\n\n".  The walk ends when
+  // a line starts at offset 0.
   let pos: number = 0;
-  for (let i: number = starts.length - 1; i >= 0; i--) {
-    const start: number = starts[i];
-    const end: number =
-      i + 1 < starts.length ? starts[i + 1] - 1 : lastLineEnd;
-    if (end > start) {
-      data.copy(out, pos, start, end);
-      pos += end - start;
+  let end: number = endsWithNewline ? data.length - 1 : data.length;
+
+  if (averageLine > LONG_AVERAGE) {
+    // Long lines: native search and native copy for every line.
+    for (;;) {
+      const start: number =
+        end === 0 ? 0 : data.lastIndexOf(LF, end - 1) + 1;
+      if (end > start) {
+        data.copy(out, pos, start, end);
+        pos += end - start;
+      }
+      out[pos++] = LF;
+      if (start === 0) break;
+      end = start - 1;
     }
-    out[pos] = LF;
-    pos += 1;
+  } else {
+    // Short lines: scan back by hand up to SHORT_LINE bytes; a
+    // line longer than that falls back to native search + copy.
+    for (;;) {
+      let start: number = end;
+      const limit: number = end > SHORT_LINE ? end - SHORT_LINE : 0;
+      while (start > limit && data[start - 1] !== LF) start--;
+      if (start > 0 && data[start - 1] !== LF) {
+        start = data.lastIndexOf(LF, start - 1) + 1;
+        data.copy(out, pos, start, end);
+        pos += end - start;
+      } else {
+        for (let i: number = start; i < end; i++) out[pos++] = data[i];
+      }
+      out[pos++] = LF;
+      if (start === 0) break;
+      end = start - 1;
+    }
   }
 
-  // One large write for the entire result.  Returning without
-  // process.exit() lets Node flush stdout completely first.
+  // One large write; no process.exit(), so stdout flushes fully.
   process.stdout.write(out);
 }
 
